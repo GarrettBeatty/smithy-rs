@@ -737,6 +737,101 @@ mod test {
             "expected STS FIPS + dual-stack endpoint, got: {uri}"
         );
     }
+
+    /// An HTTP client that answers one STS `AssumeRole` call
+    pub(super) fn assume_role_http_client(
+    ) -> aws_smithy_http_client::test_util::CaptureRequestHandler {
+        aws_smithy_http_client::test_util::capture_request(Some(
+            http::Response::builder()
+                .status(200)
+                .body(aws_smithy_types::body::SdkBody::from(
+                    r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+                        <AssumeRoleResult>
+                          <Credentials>
+                            <AccessKeyId>ASIAROLE</AccessKeyId>
+                            <SecretAccessKey>rolesecret</SecretAccessKey>
+                            <SessionToken>rolesession</SessionToken>
+                            <Expiration>2099-01-01T00:00:00Z</Expiration>
+                          </Credentials>
+                        </AssumeRoleResult>
+                       </AssumeRoleResponse>"#,
+                ))
+                .unwrap(),
+        ))
+        .0
+    }
+
+    async fn assumed_role_features(
+        config: &str,
+        env: &[(&str, &str)],
+    ) -> Vec<aws_credential_types::credential_feature::AwsCredentialFeature> {
+        #[allow(deprecated)]
+        use crate::profile::profile_file::{ProfileFileKind, ProfileFiles};
+        use crate::provider_config::ProviderConfig;
+        use aws_types::os_shim_internal::Env;
+        use aws_types::region::Region;
+
+        let provider_config = ProviderConfig::empty()
+            .with_env(Env::from_slice(env))
+            .with_region(Some(Region::new("us-east-1")))
+            .with_http_client(assume_role_http_client());
+        #[allow(deprecated)]
+        let profile_files = ProfileFiles::builder()
+            .with_contents(ProfileFileKind::Config, config)
+            .build();
+        let creds = Builder::default()
+            .configure(&provider_config)
+            .profile_files(profile_files)
+            .profile_name("admin")
+            .build()
+            .provide_credentials()
+            .await
+            .expect("assumed role credentials");
+        assert_eq!("ASIAROLE", creds.access_key_id());
+        creds
+            .get_property::<Vec<aws_credential_types::credential_feature::AwsCredentialFeature>>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn source_profile_role_credential_features() {
+        use aws_credential_types::credential_feature::AwsCredentialFeature::*;
+        let features = assumed_role_features(
+            "[profile admin]\nrole_arn = arn:aws:iam::123456789012:role/Admin\nsource_profile = dev\n\n[profile dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = secret\n",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            vec![
+                CredentialsProfileSourceProfile,
+                CredentialsStsAssumeRole,
+                CredentialsProfile
+            ],
+            features
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_source_role_keeps_source_credential_features() {
+        use aws_credential_types::credential_feature::AwsCredentialFeature::*;
+        let features = assumed_role_features(
+            "[profile admin]\nrole_arn = arn:aws:iam::123456789012:role/Admin\ncredential_source = Environment\n",
+            &[
+                ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            vec![
+                CredentialsEnvVars,
+                CredentialsStsAssumeRole,
+                CredentialsProfile
+            ],
+            features
+        );
+    }
 }
 
 #[cfg(all(test, feature = "sso"))]
@@ -1240,6 +1335,48 @@ mod credential_daemon_tests {
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"credential/get\",\"params\":{\"credential\":\"dev\"}}\n",
             request
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A role whose `source_profile` uses the credential daemon keeps the daemon's feature ID.
+    #[tokio::test]
+    async fn source_profile_role_keeps_credential_daemon_feature() {
+        use aws_credential_types::credential_feature::AwsCredentialFeature::*;
+        let (dir, socket, server) = fake_daemon("source-profile");
+        let provider_config = ProviderConfig::empty()
+            .with_env(Env::from_slice(&[(
+                "AWS_CREDENTIAL_DAEMON_SOCKET",
+                socket.to_str().unwrap(),
+            )]))
+            .with_region(Some(aws_types::region::Region::new("us-east-1")))
+            .with_http_client(super::test::assume_role_http_client());
+        #[allow(deprecated)]
+        let profile_files = EnvConfigFiles::builder()
+            .with_contents(
+                EnvConfigFileKind::Config,
+                "[profile admin]\nrole_arn = arn:aws:iam::123456789012:role/Admin\nsource_profile = dev\n\n[profile dev]\ncredential_daemon = dev\n",
+            )
+            .build();
+        let provider = Builder::default()
+            .configure(&provider_config)
+            .profile_files(profile_files)
+            .profile_name("admin")
+            .build();
+        let creds = tokio::time::timeout(Duration::from_secs(10), provider.provide_credentials())
+            .await
+            .expect("no timeout")
+            .expect("assumed role credentials");
+        assert_eq!("ASIAROLE", creds.access_key_id());
+        assert_eq!(
+            Some(&vec![
+                CredentialDaemon,
+                CredentialsProfileSourceProfile,
+                CredentialsStsAssumeRole,
+                CredentialsProfile
+            ]),
+            creds.get_property::<Vec<aws_credential_types::credential_feature::AwsCredentialFeature>>()
+        );
+        server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

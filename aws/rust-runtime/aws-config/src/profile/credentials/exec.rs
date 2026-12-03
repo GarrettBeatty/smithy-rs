@@ -13,6 +13,7 @@ use crate::profile::credentials::ProfileFileError;
 use crate::provider_config::ProviderConfig;
 use crate::sts;
 use crate::web_identity_token::{StaticConfiguration, WebIdentityTokenCredentialsProvider};
+use aws_credential_types::credential_feature::AwsCredentialFeature;
 use aws_credential_types::provider::{
     self, error::CredentialsError, ProvideCredentials, SharedCredentialsProvider,
 };
@@ -29,6 +30,8 @@ pub(super) struct AssumeRoleProvider {
     external_id: Option<String>,
     session_name: Option<String>,
     time_source: SharedTimeSource,
+    /// Whether the input credentials come from a `source_profile` (rather than a `credential_source`)
+    from_source_profile: bool,
 }
 
 impl AssumeRoleProvider {
@@ -37,6 +40,17 @@ impl AssumeRoleProvider {
         input_credentials: Credentials,
         sdk_config: &SdkConfig,
     ) -> provider::Result {
+        // The assumed role credentials keep the feature IDs of the credentials they came from,
+        // e.g. `CredentialDaemon` for `[profile admin] role_arn = ..., source_profile = dev`
+        // where `dev` sets `credential_daemon`.
+        let mut features = input_credentials
+            .get_property::<Vec<AwsCredentialFeature>>()
+            .cloned()
+            .unwrap_or_default();
+        if self.from_source_profile {
+            features.push(AwsCredentialFeature::CredentialsProfileSourceProfile);
+        }
+        features.push(AwsCredentialFeature::CredentialsStsAssumeRole);
         let config = sdk_config
             .to_builder()
             .credentials_provider(SharedCredentialsProvider::new(input_credentials))
@@ -53,11 +67,15 @@ impl AssumeRoleProvider {
             .send()
             .await
             .map_err(CredentialsError::provider_error)?;
-        sts::util::into_credentials(
+        let mut creds = sts::util::into_credentials(
             assume_role_output.credentials,
             assume_role_output.assumed_role_user,
             "AssumeRoleProvider",
-        )
+        )?;
+        creds
+            .get_property_mut_or_default::<Vec<AwsCredentialFeature>>()
+            .extend(features);
+        Ok(creds)
     }
 }
 
@@ -229,16 +247,21 @@ impl ProviderChain {
             }
         };
         tracing::debug!(base = ?repr.base(), "first credentials will be loaded from {:?}", repr.base());
+        // Only the first role can take its credentials from a `credential_source`; every later
+        // role takes them from the role before it, through `source_profile`.
+        let base_is_named_source = matches!(repr.base(), BaseProvider::NamedSource(_));
         let chain = repr
             .chain()
             .iter()
-            .map(|role_arn| {
+            .enumerate()
+            .map(|(i, role_arn)| {
                 tracing::debug!(role_arn = ?role_arn, "which will be used to assume a role");
                 AssumeRoleProvider {
                     role_arn: role_arn.role_arn.into(),
                     external_id: role_arn.external_id.map(Into::into),
                     session_name: role_arn.session_name.map(Into::into),
                     time_source: provider_config.time_source(),
+                    from_source_profile: i > 0 || !base_is_named_source,
                 }
             })
             .collect();
