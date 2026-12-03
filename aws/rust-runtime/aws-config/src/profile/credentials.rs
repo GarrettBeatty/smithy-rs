@@ -143,18 +143,18 @@ pub(crate) mod repr;
 ///
 /// ### Credentials from a credential daemon
 ///
-/// A profile in the shared config file can get its credentials from a local credential daemon,
-/// over a Unix domain socket. See [`credential_daemon`](crate::credential_daemon) for how the
-/// socket is found.
+/// A profile can get its credentials from a local credential daemon, over a Unix domain socket.
+/// See [`credential_daemon`](crate::credential_daemon) for how the socket is found.
 ///
 /// ```ini
 /// [profile dev]
 /// credential_daemon = dev
 /// ```
 ///
-/// `credential_daemon` is only read from the config file, not from the credentials file. A
-/// profile that sets it gets its credentials only from the credential daemon, ahead of every
-/// other setting of the profile, and never falls back to another source. It can not also set
+/// Like other profile settings, `credential_daemon` can be set in the shared config file or the
+/// shared credentials file, and the credentials file's value wins when both set it. A profile
+/// that sets it gets its credentials only from the credential daemon, ahead of every other
+/// setting of the profile, and never falls back to another source. It can not also set
 /// `role_arn` or `web_identity_token_file`: to assume a role, use a separate profile with
 /// `source_profile` set to the credential daemon profile. When the profile also sets
 /// `sso_session` (or `sso_start_url`) with `sso_account_id` and `sso_role_name`, the account ID
@@ -1153,15 +1153,47 @@ mod credential_daemon_tests {
     use aws_smithy_types::date_time::Format;
     use aws_smithy_types::DateTime;
     use aws_types::os_shim_internal::Env;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+    use tokio::task::JoinHandle;
 
     // The reproducer scenario: a config file profile with `credential_daemon`, and
     // `AWS_CREDENTIAL_DAEMON_SOCKET` pointing at a fake credential daemon.
     #[tokio::test]
     async fn credential_daemon_profile_loads_from_credential_daemon() {
-        let dir = std::env::temp_dir().join(format!("cd-profile-{}", std::process::id()));
+        #[allow(deprecated)]
+        let profile_files = EnvConfigFiles::builder()
+            .with_contents(
+                EnvConfigFileKind::Config,
+                "[profile dev]\ncredential_daemon = dev\n",
+            )
+            .build();
+        assert_loads_from_credential_daemon("config", profile_files).await;
+    }
+
+    // `credential_daemon` in the credentials file works like any other profile key there.
+    #[tokio::test]
+    async fn credential_daemon_in_credentials_file_loads_from_credential_daemon() {
+        #[allow(deprecated)]
+        let profile_files = EnvConfigFiles::builder()
+            .with_contents(
+                EnvConfigFileKind::Config,
+                "[profile dev]\nregion = us-east-1\n",
+            )
+            .with_contents(
+                EnvConfigFileKind::Credentials,
+                "[dev]\ncredential_daemon = dev\n",
+            )
+            .build();
+        assert_loads_from_credential_daemon("credentials", profile_files).await;
+    }
+
+    /// A fake credential daemon on a socket in a fresh temporary directory, serving one
+    /// `credential/get` call with `ASIADAEMON` credentials. The task returns the request line.
+    fn fake_daemon(tag: &str) -> (PathBuf, PathBuf, JoinHandle<String>) {
+        let dir = std::env::temp_dir().join(format!("cd-profile-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("daemon.sock");
@@ -1180,20 +1212,18 @@ mod credential_daemon_tests {
             write.write_all(reply.as_bytes()).await.unwrap();
             line
         });
+        (dir, socket, server)
+    }
 
+    #[allow(deprecated)]
+    async fn assert_loads_from_credential_daemon(tag: &str, profile_files: EnvConfigFiles) {
+        let (dir, socket, server) = fake_daemon(tag);
         let provider_config = ProviderConfig::empty()
             .with_env(Env::from_slice(&[(
                 "AWS_CREDENTIAL_DAEMON_SOCKET",
                 socket.to_str().unwrap(),
             )]))
             .with_http_client(no_traffic_client());
-        #[allow(deprecated)]
-        let profile_files = EnvConfigFiles::builder()
-            .with_contents(
-                EnvConfigFileKind::Config,
-                "[profile dev]\ncredential_daemon = dev\n",
-            )
-            .build();
         let provider = Builder::default()
             .configure(&provider_config)
             .profile_files(profile_files)

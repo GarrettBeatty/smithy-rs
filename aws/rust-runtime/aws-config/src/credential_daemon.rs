@@ -9,8 +9,8 @@
 //! Unix domain socket. The SDK sends one JSON-RPC 2.0 `credential/get` request per fetch, on a
 //! connection of its own, and reads one newline-terminated reply.
 //!
-//! This provider is part of the profile credentials provider. A profile in the shared config
-//! file selects it with the `credential_daemon` key:
+//! This provider is part of the profile credentials provider. A profile selects it with the
+//! `credential_daemon` key, in the shared config file or the shared credentials file:
 //!
 //! ```ini
 //! [profile dev]

@@ -179,27 +179,12 @@ pub(super) fn merge_in(
                 continue;
             }
         };
-        merge_into_base(section, raw_profile, kind)
+        merge_into_base(section, raw_profile)
     }
 }
 
-/// Profile keys that are only read from the config file. They are ignored in the credentials file.
-const CONFIG_FILE_ONLY_KEYS: &[&str] = &["credential_daemon"];
-
-fn merge_into_base(
-    target: &mut dyn Section,
-    profile: HashMap<Cow<'_, str>, Cow<'_, str>>,
-    kind: EnvConfigFileKind,
-) {
+fn merge_into_base(target: &mut dyn Section, profile: HashMap<Cow<'_, str>, Cow<'_, str>>) {
     for (k, v) in profile {
-        if matches!(kind, EnvConfigFileKind::Credentials)
-            && CONFIG_FILE_ONLY_KEYS
-                .iter()
-                .any(|config_only| k.eq_ignore_ascii_case(config_only))
-        {
-            tracing::warn!(profile = %target.name(), "`{k}` is only read from the config file; ignored in the credentials file");
-            continue;
-        }
         match validate_identifier(k.as_ref()) {
             Ok(k) => {
                 target.insert(k.to_owned(), Property::new(k.to_owned(), v.into()));
@@ -384,8 +369,7 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
-    fn credential_daemon_is_only_read_from_the_config_file() {
+    fn credential_daemon_is_read_from_both_files() {
         let raw = |section: &'static str, value: &'static str| -> RawProfileSet<'static> {
             let mut profile: RawProfileSet<'_> = HashMap::new();
             profile.insert(section, {
@@ -395,25 +379,25 @@ mod tests {
             });
             profile
         };
-        let config = raw("profile dev", "a");
 
-        // the credentials file can not overwrite the config file's value
+        // the credentials file can set the key on its own
         let mut base = EnvConfigSections::default();
-        merge_in(&mut base, config, EnvConfigFileKind::Config);
         merge_in(&mut base, raw("dev", "b"), EnvConfigFileKind::Credentials);
         assert_eq!(
-            Some("a"),
+            Some("b"),
             base.get_profile("dev").unwrap().get("credential_daemon")
         );
-        assert!(logs_contain(
-            "`credential_daemon` is only read from the config file; ignored in the credentials file"
-        ));
 
-        // and it can not add the key either
+        // and its value wins over the config file's, like any other key
         let mut base = EnvConfigSections::default();
+        merge_in(
+            &mut base,
+            raw("profile dev", "a"),
+            EnvConfigFileKind::Config,
+        );
         merge_in(&mut base, raw("dev", "b"), EnvConfigFileKind::Credentials);
         assert_eq!(
-            None,
+            Some("b"),
             base.get_profile("dev").unwrap().get("credential_daemon")
         );
     }
